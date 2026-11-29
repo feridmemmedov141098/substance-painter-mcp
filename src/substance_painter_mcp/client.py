@@ -153,11 +153,24 @@ class PainterRemote:
             raise
         return sock, target, token
 
+    @staticmethod
+    def _unreachable(path: str, exc: OSError) -> PainterConnectionError:
+        return PainterConnectionError(
+            f"Cannot reach Painter's bridge at {path} ({exc}). Open Substance Painter "
+            "with painter_bridge.py linked into its python/startup folder."
+        )
+
     def _send(self, request: dict[str, Any]) -> dict[str, Any]:
         path = self.config.endpoint
         chunks = []
         try:
             sock, path, token = self._connect()
+        except OSError as exc:
+            # Nothing was sent, so this is never "Painter may still finish". A
+            # connect can time out rather than be refused: on Windows, a port
+            # nobody listens on (a stale bridge file) is retried for ~2s first.
+            raise self._unreachable(path, exc) from exc
+        try:
             if token is not None:
                 request = {**request, "token": token}
             payload = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
@@ -177,10 +190,7 @@ class PainterRemote:
                 "still finish this request; check its state before repeating anything."
             ) from exc
         except OSError as exc:
-            raise PainterConnectionError(
-                f"Cannot reach Painter's bridge at {path} ({exc}). Open Substance Painter "
-                "with painter_bridge.py linked into its python/startup folder."
-            ) from exc
+            raise self._unreachable(path, exc) from exc
 
         reply = json.loads(b"".join(chunks))
         if not reply["ok"]:
