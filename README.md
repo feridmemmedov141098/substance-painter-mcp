@@ -11,7 +11,7 @@ This is a fork of [MrReverso/substance-painter-mcp](https://github.com/MrReverso
 You need Painter, [Git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/). In PowerShell:
 
 ```powershell
-git clone <this repository> substance-painter-mcp
+git clone -b windows https://github.com/feridmemmedov141098/substance-painter-mcp.git
 cd substance-painter-mcp
 uv venv --python 3.12 .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
