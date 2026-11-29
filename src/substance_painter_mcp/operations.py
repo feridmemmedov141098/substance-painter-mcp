@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 
@@ -112,7 +113,7 @@ EXPORT_PROFILES: dict[str, dict[str, Any]] = {
 # that spot, even another app, so it must not be used here. screencapture -l reads
 # this one window from the window server, and works while Painter is covered or
 # on another Space. It runs inside Painter to use Painter's Screen Recording grant.
-CAPTURE_CODE = '''
+MAC_CAPTURE_CODE = '''
 import base64
 import ctypes
 import os
@@ -176,6 +177,232 @@ if not image.save(buffer, "JPG", params["quality"]):
     raise RuntimeError("Could not encode the capture")
 result = base64.b64encode(bytes(buffer.data())).decode("ascii")
 '''
+
+# Windows: no screencapture, and QWidget.grab of the 3D view is likely black here
+# too. PrintWindow with PW_RENDERFULLCONTENT asks Windows to draw this one window,
+# GPU content included, into a bitmap, so it works while Painter is covered. If a
+# driver still hands back black, fall back to copying the screen, but only when
+# Painter's view is the window actually on top there, so another app can't leak in.
+# Win32 coordinates are physical pixels; Qt's are logical, so scale by the DPR.
+WINDOWS_CAPTURE_CODE = """
+import base64
+import ctypes
+from ctypes import wintypes
+from PySide6 import QtCore, QtGui, QtWidgets
+import substance_painter.logging as painter_log
+import substance_painter.ui as ui
+
+window = ui.get_main_window()
+if window.isMinimized() or not window.isVisible():
+    raise RuntimeError("Painter's window is minimized or hidden, so it can't be captured")
+
+HANDLE = ctypes.c_void_p
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+user32.GetDC.restype = HANDLE
+user32.GetDC.argtypes = [HANDLE]
+user32.ReleaseDC.argtypes = [HANDLE, HANDLE]
+user32.GetWindowRect.argtypes = [HANDLE, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [HANDLE, ctypes.POINTER(wintypes.POINT)]
+user32.PrintWindow.argtypes = [HANDLE, HANDLE, wintypes.UINT]
+user32.IsIconic.argtypes = [HANDLE]
+user32.WindowFromPoint.restype = HANDLE
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.GetAncestor.restype = HANDLE
+user32.GetAncestor.argtypes = [HANDLE, wintypes.UINT]
+gdi32.CreateCompatibleDC.restype = HANDLE
+gdi32.CreateCompatibleDC.argtypes = [HANDLE]
+gdi32.CreateCompatibleBitmap.restype = HANDLE
+gdi32.CreateCompatibleBitmap.argtypes = [HANDLE, ctypes.c_int, ctypes.c_int]
+gdi32.SelectObject.restype = HANDLE
+gdi32.SelectObject.argtypes = [HANDLE, HANDLE]
+gdi32.BitBlt.argtypes = [
+    HANDLE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    HANDLE, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+]
+gdi32.GetDIBits.argtypes = [
+    HANDLE, HANDLE, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p,
+    wintypes.UINT,
+]
+gdi32.DeleteObject.argtypes = [HANDLE]
+gdi32.DeleteDC.argtypes = [HANDLE]
+
+PW_RENDERFULLCONTENT = 2
+SRCCOPY_CAPTUREBLT = 0x00CC0020 | 0x40000000
+GA_ROOT, GA_ROOTOWNER = 2, 3
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+hwnd = int(window.winId())
+if user32.IsIconic(hwnd):
+    raise RuntimeError("Painter's window is minimized, so it can't be captured")
+frame = wintypes.RECT()
+if not user32.GetWindowRect(hwnd, ctypes.byref(frame)):
+    raise RuntimeError("Windows didn't report Painter's window position")
+width, height = frame.right - frame.left, frame.bottom - frame.top
+if width <= 0 or height <= 0:
+    raise RuntimeError("Painter's window has no size, so it can't be captured")
+
+
+def region():
+    # The area to keep, as (x, y, w, h) in physical pixels inside the window bitmap.
+    if params["view"] == "window":
+        visible = wintypes.RECT()
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi")
+            dwmapi.DwmGetWindowAttribute.argtypes = [
+                HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            failed = dwmapi.DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(visible), ctypes.sizeof(visible)
+            )
+        except OSError:
+            failed = 1
+        if failed:  # keep everything, invisible resize borders included
+            return 0, 0, width, height
+        return (visible.left - frame.left, visible.top - frame.top,
+                visible.right - visible.left, visible.bottom - visible.top)
+    viewer = window.findChild(QtWidgets.QWidget, "Viewer3D")
+    if viewer is None or not viewer.isVisible():
+        raise RuntimeError("Painter's 3D view isn't visible. Show it, or use view='window'")
+    client = wintypes.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(client))
+    scale = window.devicePixelRatioF()
+    origin = viewer.mapTo(window, QtCore.QPoint(0, 0))
+    return (
+        round(client.x - frame.left + origin.x() * scale),
+        round(client.y - frame.top + origin.y() * scale),
+        round(viewer.width() * scale),
+        round(viewer.height() * scale),
+    )
+
+
+def clamp(box):
+    x, y, w, h = box
+    x, y = max(0, min(x, width - 1)), max(0, min(y, height - 1))
+    return x, y, max(1, min(w, width - x)), max(1, min(h, height - y))
+
+
+def grab(source):
+    # Return the whole window as a QImage, from PrintWindow or from the screen.
+    screen_dc = user32.GetDC(None)
+    memory_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    previous = gdi32.SelectObject(memory_dc, bitmap)
+    try:
+        if source == "print":
+            drawn = user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT)
+        else:
+            drawn = gdi32.BitBlt(
+                memory_dc, 0, 0, width, height, screen_dc, frame.left, frame.top,
+                SRCCOPY_CAPTUREBLT,
+            )
+        # GetDIBits needs the bitmap deselected first.
+        gdi32.SelectObject(memory_dc, previous)
+        previous = None
+        if not drawn:
+            return None
+        info = BITMAPINFO()
+        header = info.bmiHeader
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth, header.biHeight = width, -height  # negative: top-down rows
+        header.biPlanes, header.biBitCount, header.biCompression = 1, 32, 0
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if gdi32.GetDIBits(memory_dc, bitmap, 0, height, pixels, ctypes.byref(info), 0) != height:
+            return None
+        # 32-bit BGRX rows are exactly QImage's Format_RGB32 on little-endian Windows.
+        return QtGui.QImage(
+            pixels.raw, width, height, width * 4, QtGui.QImage.Format.Format_RGB32
+        ).copy()
+    finally:
+        if previous is not None:
+            gdi32.SelectObject(memory_dc, previous)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(memory_dc)
+        user32.ReleaseDC(None, screen_dc)
+
+
+def blank(image, box):
+    # True when a grid of samples is all black: what a failed GPU capture looks like.
+    x, y, w, h = box
+    for row in range(8):
+        for column in range(8):
+            color = QtGui.QColor(image.pixel(
+                x + (2 * column + 1) * w // 16, y + (2 * row + 1) * h // 16
+            ))
+            if max(color.red(), color.green(), color.blue()) > 4:
+                return False
+    return True
+
+
+def on_top(box):
+    # True when Painter owns every sampled screen point of the box.
+    x, y, w, h = box
+    inset = 4
+    for fx, fy in ((0.5, 0.5), (0, 0), (1, 0), (0, 1), (1, 1), (0.5, 0), (0.5, 1)):
+        point = wintypes.POINT(
+            frame.left + x + min(max(round(fx * w), inset), w - inset),
+            frame.top + y + min(max(round(fy * h), inset), h - inset),
+        )
+        found = user32.WindowFromPoint(point)
+        if not found:
+            return False
+        if hwnd not in (user32.GetAncestor(found, GA_ROOT), user32.GetAncestor(found, GA_ROOTOWNER)):
+            return False
+    return True
+
+
+box = clamp(region())
+method = params.get("method", "auto")
+if method not in ("auto", "print", "screen"):
+    raise RuntimeError("SP_MCP_CAPTURE_METHOD must be auto, print or screen")
+image = grab("print") if method in ("auto", "print") else None
+if method == "print" and (image is None or blank(image, box)):
+    raise RuntimeError("PrintWindow returned a black image of Painter's view")
+if image is None or blank(image, box):
+    if not on_top(box):
+        raise RuntimeError(
+            "Windows returned a black image of Painter's view, and copying it from the screen "
+            "needs Painter's view in front: another window covers it. Bring Painter to the "
+            "front, or set SP_MCP_CAPTURE_METHOD=print to keep trying PrintWindow only"
+        )
+    if method == "auto":
+        painter_log.info("Painter MCP: PrintWindow returned black, captured from the screen")
+    image = grab("screen")
+    if image is None or blank(image, box):
+        raise RuntimeError(
+            "Painter's view captured as black. If the display is asleep or locked, wake it"
+        )
+image = image.copy(*box)
+
+size = params["max_size"]
+if max(image.width(), image.height()) > size:
+    image = image.scaled(
+        size, size, QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+        QtCore.Qt.TransformationMode.SmoothTransformation,
+    )
+buffer = QtCore.QBuffer()
+buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+if not image.save(buffer, "JPG", params["quality"]):
+    raise RuntimeError("Could not encode the capture")
+result = base64.b64encode(bytes(buffer.data())).decode("ascii")
+"""
+
+CAPTURE_CODE = WINDOWS_CAPTURE_CODE if sys.platform == "win32" else MAC_CAPTURE_CODE
 
 GET_CAMERA_CODE = '''
 from PySide6 import QtWidgets
@@ -385,7 +612,7 @@ class PainterOperations:
             "painter_version": app_version,
             "python_api_version": str(api),
             "project_open": project_open,
-            "socket": self.remote.config.socket_path,
+            "bridge": self.remote.config.endpoint,
         }
 
     def capture_viewport(self, view: str = "3d", max_size: int = 1400) -> str:
@@ -402,6 +629,7 @@ class PainterOperations:
                     "max_size": max_size,
                     "quality": CAPTURE_JPEG_QUALITY,
                     "timeout": CAPTURE_SECONDS,
+                    "method": os.getenv("SP_MCP_CAPTURE_METHOD", "auto"),
                 },
             )
         )

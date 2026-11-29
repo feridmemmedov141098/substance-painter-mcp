@@ -1,4 +1,9 @@
-"""Client for painter_plugin/painter_bridge.py, over a private Unix socket."""
+"""Client for painter_plugin/painter_bridge.py.
+
+macOS and Linux use a private Unix socket. Windows has no AF_UNIX in Python, so
+there the bridge listens on 127.0.0.1 and publishes its port and a random token
+in a file only this user can read.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ from dataclasses import dataclass
 import json
 import os
 import socket
+import sys
 from typing import Any, Literal
 
 
@@ -13,6 +19,15 @@ Kind = Literal["python", "session", "eval", "js"]
 
 CHUNK_BYTES = 1024 * 1024
 DEFAULT_SOCKET = "~/.painter_bridge.sock"
+DEFAULT_TRANSPORT = "tcp" if sys.platform == "win32" else "unix"
+
+
+def default_bridge_file() -> str:
+    """Where the TCP bridge publishes its port and token. Keep in step with painter_bridge.py."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(base, "substance-painter-mcp", "bridge.json")
+    return os.path.expanduser("~/.painter_bridge.json")
 
 
 class PainterRemoteError(RuntimeError):
@@ -35,13 +50,28 @@ class PainterScriptError(PainterRemoteError):
 class PainterRemoteConfig:
     socket_path: str = DEFAULT_SOCKET
     timeout_seconds: float = 30.0
+    transport: Literal["unix", "tcp"] = DEFAULT_TRANSPORT
+    bridge_file: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("unix", "tcp"):
+            raise ValueError("SP_MCP_TRANSPORT must be unix or tcp")
 
     @classmethod
     def from_env(cls) -> "PainterRemoteConfig":
         return cls(
             socket_path=os.getenv("SP_MCP_SOCKET", DEFAULT_SOCKET),
             timeout_seconds=float(os.getenv("SP_MCP_TIMEOUT", "30")),
+            transport=os.getenv("SP_MCP_TRANSPORT") or DEFAULT_TRANSPORT,
+            bridge_file=os.getenv("SP_MCP_BRIDGE_FILE") or None,
         )
+
+    @property
+    def endpoint(self) -> str:
+        """Human-readable description of where the bridge is expected."""
+        if self.transport == "tcp":
+            return f"tcp via {self.bridge_file or default_bridge_file()}"
+        return self.socket_path
 
 
 class PainterRemote:
@@ -90,14 +120,48 @@ class PainterRemote:
         reply = self._send({"kind": "session", "code": code})
         return {"result": reply["result"], "output": reply["output"]}
 
+    def _read_bridge_file(self) -> tuple[str, int, str]:
+        path = os.path.expanduser(self.config.bridge_file or default_bridge_file())
+        try:
+            with open(path, encoding="utf-8") as handle:
+                info = json.load(handle)
+            return str(info.get("host", "127.0.0.1")), int(info["port"]), str(info["token"])
+        except FileNotFoundError as exc:
+            raise PainterConnectionError(
+                f"Painter's bridge hasn't started: {path} doesn't exist. Open Substance "
+                "Painter with painter_bridge.py installed in its python/startup folder."
+            ) from exc
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise PainterConnectionError(f"Can't read Painter's bridge file {path} ({exc})") from exc
+
+    def _connect(self) -> tuple[socket.socket, str, str | None]:
+        """Open a connection to the bridge; return it, where it went, and the token."""
+        if self.config.transport == "tcp":
+            host, port, token = self._read_bridge_file()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            target = f"{host}:{port}"
+            address: Any = (host, port)
+        else:
+            sock = socket.socket(socket.AF_UNIX)
+            target = os.path.expanduser(self.config.socket_path)
+            token, address = None, target
+        try:
+            sock.settimeout(self.config.timeout_seconds)
+            sock.connect(address)
+        except BaseException:
+            sock.close()
+            raise
+        return sock, target, token
+
     def _send(self, request: dict[str, Any]) -> dict[str, Any]:
-        path = os.path.expanduser(self.config.socket_path)
-        payload = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
+        path = self.config.endpoint
         chunks = []
         try:
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(self.config.timeout_seconds)
-                sock.connect(path)
+            sock, path, token = self._connect()
+            if token is not None:
+                request = {**request, "token": token}
+            payload = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
+            with sock:
                 sock.sendall(payload)
                 while not chunks or not chunks[-1].endswith(b"\n"):
                     chunk = sock.recv(CHUNK_BYTES)

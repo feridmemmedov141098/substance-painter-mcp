@@ -15,6 +15,10 @@ from substance_painter_mcp.client import (
     PainterTimeoutError,
 )
 
+# These exercise the Unix-socket transport. Windows Python has no AF_UNIX; the
+# Windows TCP transport is covered by test_bridge_tcp.py.
+pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX")
+
 
 class FakeBridge:
     """Unix-socket server that answers like painter_plugin/painter_bridge.py."""

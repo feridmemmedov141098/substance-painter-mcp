@@ -20,6 +20,10 @@ Repository = "https://github.com/MrReverso/substance-painter-mcp"
 dev = [
     "pytest>=8,<10",
 ]
+# Runs the bridge and Windows capture tests; Painter itself ships its own PySide6.
+qt = [
+    "PySide6-Essentials>=6.5",
+]
 
 [project.scripts]
 substance-painter-mcp = "substance_painter_mcp.server:main"

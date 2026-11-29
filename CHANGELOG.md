@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## Windows support (fork of 1.2.0)
+
+### Added
+
+- Windows 10/11 support. On Windows the bridge listens on `127.0.0.1` and publishes its port and a random 256-bit token in `%LOCALAPPDATA%\substance-painter-mcp\bridge.json`; requests without the token are refused before anything runs. macOS keeps the Unix socket.
+- Windows viewport capture for `capture_viewport` and `capture_turntable`: `PrintWindow` with `PW_RENDERFULLCONTENT`, cropped to the 3D view in physical pixels, with a screen-copy fallback only when Painter's view is in front.
+- `scripts/install_bridge.ps1` installs a loader into Painter's startup folder without symlinks.
+- Settings `SP_MCP_TRANSPORT`, `SP_MCP_BRIDGE_FILE`, `SP_MCP_PORT` and `SP_MCP_CAPTURE_METHOD`.
+- Tests that run the real bridge over TCP with Qt, and the Windows capture code against a simulated Win32 API.
+
+### Changed
+
+- `painter_status` reports `bridge` (where it connects) instead of `socket`.
+
 ## 1.2.0
 
 Changes from reading all five Painter MCP projects and testing what they suggested on Painter 12.2.0.
